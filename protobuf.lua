@@ -55,6 +55,8 @@ files {
   "src/google/protobuf/message_lite.cc",
   "src/google/protobuf/micro_string.cc",
   "src/google/protobuf/naming_style.cc",
+  "src/google/protobuf/offset_ptr.cc",
+  "src/google/protobuf/option_interpreter.cc",
   "src/google/protobuf/parse_context.cc",
   "src/google/protobuf/port.cc",
   "src/google/protobuf/raw_ptr.cc",

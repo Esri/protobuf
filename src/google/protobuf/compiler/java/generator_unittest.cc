@@ -530,6 +530,181 @@ TEST_F(JavaGeneratorTest, ExtensionsPublicImportsAreKnown) {
 }
 
 
+TEST_F(JavaGeneratorTest, OneofHasBitsBuildPartial) {
+  CreateTempFile("oneof_has_bits.proto",
+                 R"schema(
+    syntax = "proto2";
+    package com.google.protos;
+    option java_multiple_files = true;
+    message SubMsg {
+      optional int32 x = 1;
+    }
+    message TestOneofHasBits {
+      optional int32 regular_int = 1;
+      oneof my_oneof {
+        int32 oneof_int = 2;
+        string oneof_str = 3;
+        SubMsg oneof_msg = 4;
+      }
+    })schema");
+
+  RunProtoc(
+      "protocol_compiler --proto_path=$tmpdir --java_out=$tmpdir "
+      "oneof_has_bits.proto");
+
+  ExpectNoErrors();
+  EXPECT_TRUE(
+      FileGenerated(PACKAGE_PREFIX "com/google/protos/TestOneofHasBits.java"));
+  // Verify message typed field in oneof is treated like regular message typed
+  // fields (checked via from_bitField0_ & 0x00000008).
+  EXPECT_TRUE(FileContainsSubstring(PACKAGE_PREFIX
+                                    "com/google/protos/TestOneofHasBits.java",
+                                    "((from_bitField0_ & 0x00000008) != 0)"));
+  // Verify non-message oneof fields are grouped together by bitField
+  // membership (0x00000002 | 0x00000004 = 0x00000006).
+  EXPECT_TRUE(FileContainsSubstring(
+      PACKAGE_PREFIX "com/google/protos/TestOneofHasBits.java",
+      "to_bitField0_ |= (from_bitField0_ & 0x00000006);"));
+  // Verify clear<FieldName>() clears the individual has-bit.
+  EXPECT_TRUE(FileContainsSubstring(
+      PACKAGE_PREFIX "com/google/protos/TestOneofHasBits.java",
+      "public Builder clearOneofInt() {\n"
+      "      if (myOneofCase_ == 2) {\n"
+      "        myOneofCase_ = 0;\n"
+      "        bitField0_ = (bitField0_ & ~0x00000002);\n"
+      "        myOneof_ = null;\n"
+      "        onChanged();\n"
+      "      }\n"
+      "      return this;\n"
+      "    }"));
+  EXPECT_TRUE(FileContainsSubstring(
+      PACKAGE_PREFIX "com/google/protos/TestOneofHasBits.java",
+      "public Builder clearOneofStr() {\n"
+      "      if (myOneofCase_ == 3) {\n"
+      "        myOneofCase_ = 0;\n"
+      "        bitField0_ = (bitField0_ & ~0x00000004);\n"
+      "        myOneof_ = null;\n"
+      "        onChanged();\n"
+      "      }\n"
+      "      return this;\n"
+      "    }"));
+  EXPECT_TRUE(FileContainsSubstring(
+      PACKAGE_PREFIX "com/google/protos/TestOneofHasBits.java",
+      "public Builder clearOneofMsg() {\n"
+      "      if (oneofMsgBuilder_ == null) {\n"
+      "        if (myOneofCase_ == 4) {\n"
+      "          myOneofCase_ = 0;\n"
+      "          bitField0_ = (bitField0_ & ~0x00000008);\n"
+      "          myOneof_ = null;\n"
+      "          onChanged();\n"
+      "        }\n"
+      "      } else {\n"
+      "        if (myOneofCase_ == 4) {\n"
+      "          myOneofCase_ = 0;\n"
+      "          bitField0_ = (bitField0_ & ~0x00000008);\n"
+      "          myOneof_ = null;\n"
+      "        }\n"
+      "        oneofMsgBuilder_.clear();\n"
+      "      }\n"
+      "      return this;\n"
+      "    }"));
+  // Verify parse<FieldName>() methods encapsulate oneof parsing and
+  // bookkeeping.
+  EXPECT_TRUE(FileContainsSubstring(
+      PACKAGE_PREFIX "com/google/protos/TestOneofHasBits.java",
+      "private void parseOneofInt(\n"
+      "        com.google.protobuf.CodedInputStream input)\n"
+      "        throws java.io.IOException {\n"
+      "      myOneof_ = input.readInt32();\n"
+      "      switch (myOneofCase_) {\n"
+      "      default:\n"
+      "        clearMyOneofHasBits(); // fallthrough\n"
+      "      case 0:\n"
+      "        myOneofCase_ = 2;\n"
+      "        bitField0_ |= 0x00000002; // fallthrough\n"
+      "      case 2:\n"
+      "        break;\n"
+      "      }\n"
+      "    }"));
+  EXPECT_TRUE(FileContainsSubstring(
+      PACKAGE_PREFIX "com/google/protos/TestOneofHasBits.java",
+      "private void parseOneofStr(\n"
+      "        com.google.protobuf.CodedInputStream input)\n"
+      "        throws java.io.IOException {"));
+  EXPECT_TRUE(FileContainsSubstring(
+      PACKAGE_PREFIX "com/google/protos/TestOneofHasBits.java",
+      "private void parseOneofMsg(\n"
+      "        com.google.protobuf.CodedInputStream input,\n"
+      "        com.google.protobuf.ExtensionRegistryLite extensionRegistry)\n"
+      "        throws java.io.IOException {"));
+  EXPECT_TRUE(FileContainsSubstring(PACKAGE_PREFIX
+                                    "com/google/protos/TestOneofHasBits.java",
+                                    "parseOneofInt(input);"));
+  EXPECT_TRUE(FileContainsSubstring(PACKAGE_PREFIX
+                                    "com/google/protos/TestOneofHasBits.java",
+                                    "parseOneofStr(input);"));
+  EXPECT_TRUE(FileContainsSubstring(
+      PACKAGE_PREFIX "com/google/protos/TestOneofHasBits.java",
+      "parseOneofMsg(input, extensionRegistry);"));
+}
+
+TEST_F(JavaGeneratorTest, DependencyDescriptorReferences) {
+  CreateTempFile("google/protobuf/java_features.proto",
+                 pb::JavaFeatures::descriptor()->file()->DebugString());
+  CreateTempFile("dep.proto", R"schema(
+    syntax = "proto3";
+    package dep;
+    option java_package = "com.example.dep";
+    option java_outer_classname = "DepProto";
+    message Dep {
+      int32 value = 1;
+    }
+  )schema");
+  CreateTempFile("foo.proto", R"schema(
+    edition = "2024";
+    package foo;
+    import "dep.proto";
+    import "google/protobuf/descriptor.proto";
+    import "google/protobuf/java_features.proto";
+    option java_package = "com.example.foo";
+    option java_outer_classname = "FooProto";
+    message Foo {
+      option features.(pb.java).nest_in_file_class = YES;
+      dep.Dep dep = 1;
+      google.protobuf.FileOptions file_options = 2;
+    }
+  )schema");
+
+  RunProtoc(
+      "protocol_compiler --proto_path=$tmpdir --java_out=$tmpdir "
+      "foo.proto dep.proto google/protobuf/java_features.proto");
+  ExpectNoErrors();
+
+  EXPECT_TRUE(
+      FileContainsSubstring("com/example/foo/FooProto.java",
+                            "public static final class InternalDescriptors"));
+  // Normal dependencies use getDescriptor() so they compile against pre-4.37
+  // prebuilt dependency jars.
+  EXPECT_TRUE(
+      FileContainsSubstring("com/example/foo/FooProto.java",
+                            "com.example.dep.DepProto.getDescriptor(),"));
+  EXPECT_FALSE(
+      FileContainsSubstring("com/example/foo/FooProto.java",
+                            "DepProto.InternalDescriptors.descriptor"));
+  // descriptor.proto and java_features.proto are shipped with protobuf-java
+  // and use InternalDescriptors.descriptor to break the DescriptorProtos <->
+  // JavaFeaturesProto circular static initialization.
+  EXPECT_TRUE(FileContainsSubstring(
+      "com/example/foo/FooProto.java",
+      "com.google.protobuf.DescriptorProtos.InternalDescriptors.descriptor,"));
+  EXPECT_TRUE(FileContainsSubstring(
+      "com/example/foo/FooProto.java",
+      "com.google.protobuf.JavaFeaturesProto.InternalDescriptors.descriptor,"));
+  EXPECT_TRUE(FileContainsSubstring(
+      "com/google/protobuf/JavaFeaturesProto.java",
+      "com.google.protobuf.DescriptorProtos.InternalDescriptors.descriptor,"));
+}
+
 }  // namespace
 }  // namespace java
 }  // namespace compiler

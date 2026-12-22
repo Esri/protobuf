@@ -8,9 +8,13 @@
 #include "google/protobuf/compiler/cpp/generator.h"
 
 #include <memory>
+#include <string>
 
 #include "google/protobuf/descriptor.pb.h"
 #include <gtest/gtest.h>
+#include "absl/strings/escaping.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/substitute.h"
 #include "google/protobuf/compiler/command_line_interface_tester.h"
 #include "google/protobuf/cpp_features.pb.h"
 #include "google/protobuf/cpp_file_options.pb.h"
@@ -376,6 +380,42 @@ TEST_F(CppGeneratorTest, CtypeOnExtensionTest) {
       "extensions");
 }
 
+TEST_F(CppGeneratorTest, DeprecatedEnumMessageIsNotSelfWarning) {
+  CreateTempFile("foo.proto", R"schema(
+    syntax = "proto3";
+    message Result {
+      enum Status {
+        option deprecated = true;
+        UNSET = 0;
+        OK = 1;
+        FAILED = 2;
+      }
+    })schema");
+
+  RunProtoc(
+      "protocol_compiler --proto_path=$tmpdir --cpp_out=$tmpdir foo.proto");
+
+  ExpectNoErrors();
+  ExpectFileContentContainsSubstring(
+      "foo.pb.h",
+      "PROTOBUF_IGNORE_DEPRECATION_START\n"
+      "template <>\n"
+      "internal::EnumTraitsT<::Result_Status_internal_data_>\n"
+      "    internal::EnumTraitsImpl::value<::Result_Status>;\n"
+      "PROTOBUF_IGNORE_DEPRECATION_STOP\n");
+  ExpectFileContentContainsSubstring(
+      "foo.pb.h",
+      "PROTOBUF_IGNORE_DEPRECATION_START\n"
+      "template <>\n"
+      "struct is_proto_enum<::Result_Status> : std::true_type {};\n"
+      "template <>\n"
+      "inline const EnumDescriptor* PROTOBUF_NONNULL "
+      "GetEnumDescriptor<::Result_Status>() {\n"
+      "  return ::Result_Status_descriptor();\n"
+      "}\n"
+      "PROTOBUF_IGNORE_DEPRECATION_STOP\n");
+}
+
 TEST_F(CppGeneratorTest, DeprecatedNestedEnumValueImportIsNotSelfWarning) {
   // The class-scoped alias for a deprecated nested enum value initializes
   // itself from the deprecated enumerator, which would otherwise trigger
@@ -422,6 +462,143 @@ TEST_F(CppGeneratorTest, NonDeprecatedEnumValueImportHasNoSuppression) {
                                         "PROTOBUF_IGNORE_DEPRECATION_START");
 }
 
+TEST_F(CppGeneratorTest, MapOptionsDeterministicSerialization) {
+  CreateTempFile("map_option.proto",
+                 absl::Substitute(
+                     R"schema(
+    syntax = "proto2";
+    package test;
+    import "$0";
+
+    message MapOption {
+      map<string, string> values = 1;
+    }
+
+    extend $1 {
+      optional MapOption file_opt = 50000;
+    }
+    extend $2 {
+      optional MapOption msg_opt = 50001;
+    }
+    extend $3 {
+      optional MapOption field_opt = 50002;
+    }
+  )schema",
+                     google::protobuf::FileOptions::descriptor()->file()->name(),
+                     google::protobuf::FileOptions::descriptor()->full_name(),
+                     google::protobuf::MessageOptions::descriptor()->full_name(),
+                     google::protobuf::FieldOptions::descriptor()->full_name()));
+
+  CreateTempFile("foo.proto",
+                 R"schema(
+    syntax = "proto2";
+    package test;
+    import "map_option.proto";
+
+    option (test.file_opt) = {
+      values: [
+        { key: "a", value: "1" },
+        { key: "b", value: "2" },
+        { key: "c", value: "3" },
+        { key: "d", value: "4" }
+      ]
+    };
+
+    message Foo {
+      option (test.msg_opt) = {
+        values: [
+          { key: "x", value: "24" },
+          { key: "y", value: "25" },
+          { key: "z", value: "26" }
+        ]
+      };
+      optional int32 bar = 1 [(test.field_opt) = {
+        values: [
+          { key: "m", value: "13" },
+          { key: "n", value: "14" }
+        ]
+      }];
+    }
+  )schema");
+
+  CreateTempDir("out1");
+  RunProtoc(
+      "protocol_compiler --proto_path=$tmpdir --cpp_out=$tmpdir/out1 "
+      "foo.proto");
+  ExpectNoErrors();
+  std::string file_content1 = FileContents("out1/foo.pb.cc");
+
+  CreateTempDir("out2");
+  RunProtoc(
+      "protocol_compiler --proto_path=$tmpdir --cpp_out=$tmpdir/out2 "
+      "foo.proto");
+  ExpectNoErrors();
+  std::string file_content2 = FileContents("out2/foo.pb.cc");
+
+  EXPECT_EQ(file_content1, file_content2);
+}
+
+TEST_F(CppGeneratorTest, InlineAnnotationsKeepSameMetadata) {
+  CreateTempFile("foo.proto",
+                 R"schema(
+    syntax = "proto2";
+    message Foo {
+      optional int32 bar = 1;
+    })schema");
+
+  // proto_h moves the annotated code from foo.pb.h to foo.proto.h, so this
+  // covers both headers, with and without annotations.
+  const std::string options =
+      "proto_h,annotate_headers,annotation_pragma_name=pragma,"
+      "annotation_guard_name=guard";
+  CreateTempDir("separate");
+  RunProtoc(absl::StrCat("protocol_compiler --proto_path=$tmpdir --cpp_out=",
+                         options, ":$tmpdir/separate foo.proto"));
+  ExpectNoErrors();
+  // Seed the separate annotation files to detect if inline mode writes them.
+  CreateTempFile("inline/foo.pb.h.meta", "placeholder");
+  CreateTempFile("inline/foo.proto.h.meta", "placeholder");
+  RunProtoc(absl::StrCat(
+      "protocol_compiler --proto_path=$tmpdir --cpp_out=", options,
+      ",experimental_inline_annotations:$tmpdir/inline foo.proto"));
+  ExpectNoErrors();
+
+  for (const char* header : {"foo.pb.h", "foo.proto.h"}) {
+    SCOPED_TRACE(header);
+    const std::string info_path = absl::StrCat(header, ".meta");
+    // The header is unchanged apart from a trailing comment that embeds the
+    // annotations, which are no longer written to a separate file.
+    EXPECT_EQ(FileContents(absl::StrCat("inline/", header)),
+              absl::StrCat(FileContents(absl::StrCat("separate/", header)),
+                           "// ", info_path, " ",
+                           absl::Base64Escape(FileContents(
+                               absl::StrCat("separate/", info_path))),
+                           "\n"));
+    ExpectFileContent(absl::StrCat("inline/", info_path), "placeholder");
+  }
+}
+
+TEST_F(CppGeneratorTest, InlineAnnotationsIgnoredWithoutAnnotateHeaders) {
+  CreateTempFile("foo.proto",
+                 R"schema(
+    syntax = "proto2";
+    message Foo {
+      optional int32 bar = 1;
+    })schema");
+
+  CreateTempDir("default");
+  RunProtoc(
+      "protocol_compiler --proto_path=$tmpdir --cpp_out=$tmpdir/default "
+      "foo.proto");
+  ExpectNoErrors();
+  CreateTempDir("inline");
+  RunProtoc(
+      "protocol_compiler --proto_path=$tmpdir "
+      "--cpp_out=experimental_inline_annotations:$tmpdir/inline foo.proto");
+  ExpectNoErrors();
+
+  EXPECT_EQ(FileContents("inline/foo.pb.h"), FileContents("default/foo.pb.h"));
+}
 
 }  // namespace
 }  // namespace cpp
